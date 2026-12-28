@@ -1,5 +1,7 @@
 # ircd-history
 
+The maintained tree, including the web client and the install guides, is [decisionsciencecorp/ircd-org](https://github.com/decisionsciencecorp/ircd-org). This repository is the earlier sidecar-only tree.
+
 A history sidecar for [dsc-ircd]. It runs as its own process beside the
 daemon, reads dsc-ircd's local event log, and serves what an org-chat client
 needs beyond plain IRC over a small authenticated JSON API: direct-message
