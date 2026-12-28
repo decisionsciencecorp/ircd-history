@@ -1,5 +1,6 @@
 //! JSON query API (see `docs/API.md`).
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -7,8 +8,8 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD, AUTHORIZATION, ORIGIN, VARY,
-    WWW_AUTHENTICATE,
+    ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD,
+    AUTHORIZATION, ORIGIN, VARY, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -16,11 +17,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use rusqlite::Connection;
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::{Accounts, LoginError, Sessions};
-use crate::store;
+use crate::store::{self, Conv};
 
 /// Default page size for message lists.
 pub const DEFAULT_LIMIT: u32 = 50;
@@ -37,6 +39,10 @@ pub struct AppState {
     pub sessions: Sessions,
     pub accounts: Accounts,
     pub cors_origin: Option<String>,
+    /// Directory holding uploaded files (`0700`).
+    pub files_dir: PathBuf,
+    /// Largest accepted upload body.
+    pub max_upload_bytes: u64,
 }
 
 /// A JSON error response: `{"error": "..."}`.
@@ -51,19 +57,19 @@ impl ApiError {
         Self { status, message }
     }
 
-    fn unauthorized() -> Self {
+    pub(crate) fn unauthorized() -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "missing or invalid bearer token")
     }
 
-    fn bad_request(message: &'static str) -> Self {
+    pub(crate) fn bad_request(message: &'static str) -> Self {
         Self::new(StatusCode::BAD_REQUEST, message)
     }
 
-    fn not_found() -> Self {
+    pub(crate) fn not_found() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not found")
     }
 
-    fn internal() -> Self {
+    pub(crate) fn internal() -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
     }
 }
@@ -79,8 +85,8 @@ impl IntoResponse for ApiError {
     }
 }
 
-type Shared = Arc<AppState>;
-type ApiResult<T> = Result<T, ApiError>;
+pub type Shared = Arc<AppState>;
+pub type ApiResult<T> = Result<T, ApiError>;
 
 /// Build the router with CORS applied to every route.
 pub fn router(state: Shared) -> Router {
@@ -96,6 +102,13 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/dms/{peer}/messages", get(dm_messages))
         .route("/v1/channels/{channel}/tags", get(channel_tags))
         .route("/v1/threads/{msgid}", get(thread))
+        .merge(crate::messages::routes())
+        .merge(crate::unread::routes())
+        .merge(crate::activity::routes())
+        .merge(crate::search::routes())
+        .merge(crate::files::routes())
+        .merge(crate::pins::routes())
+        .merge(crate::saves::routes())
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(Arc::clone(&state), cors))
         .with_state(state)
@@ -125,7 +138,7 @@ async fn cors(State(st): State<Shared>, req: Request, next: Next) -> Response {
             let h = r.headers_mut();
             h.insert(
                 ACCESS_CONTROL_ALLOW_METHODS,
-                HeaderValue::from_static("GET, POST, DELETE"),
+                HeaderValue::from_static("GET, POST, PUT, DELETE"),
             );
             h.insert(
                 ACCESS_CONTROL_ALLOW_HEADERS,
@@ -138,8 +151,12 @@ async fn cors(State(st): State<Shared>, req: Request, next: Next) -> Response {
         next.run(req).await
     };
     if let (true, Some(allow)) = (origin_ok, allow) {
-        resp.headers_mut()
-            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, allow);
+        let h = resp.headers_mut();
+        h.insert(ACCESS_CONTROL_ALLOW_ORIGIN, allow);
+        h.insert(
+            ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("content-disposition"),
+        );
     }
     resp.headers_mut()
         .append(VARY, HeaderValue::from_static("origin"));
@@ -158,7 +175,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// The authenticated account, or 401.
-fn caller(st: &AppState, headers: &HeaderMap) -> ApiResult<String> {
+pub(crate) fn caller(st: &AppState, headers: &HeaderMap) -> ApiResult<String> {
     let token = bearer(headers).ok_or_else(ApiError::unauthorized)?;
     st.sessions
         .check(token, Instant::now())
@@ -166,7 +183,7 @@ fn caller(st: &AppState, headers: &HeaderMap) -> ApiResult<String> {
 }
 
 /// Run a query on the blocking pool with the API connection.
-async fn with_db<T, F>(st: &Shared, f: F) -> ApiResult<T>
+pub(crate) async fn with_db<T, F>(st: &Shared, f: F) -> ApiResult<T>
 where
     F: FnOnce(&Connection) -> anyhow::Result<T> + Send + 'static,
     T: Send + 'static,
@@ -186,16 +203,44 @@ where
 
 /// Parse and clamp an optional `limit` query value.
 pub fn clamp_limit(raw: Option<&str>) -> ApiResult<u32> {
+    parse_limit(raw, DEFAULT_LIMIT, MAX_LIMIT)
+}
+
+/// Parse an optional `limit`, clamped to `1..=max`, `default` when absent.
+pub fn parse_limit(raw: Option<&str>, default: u32, max: u32) -> ApiResult<u32> {
     let Some(raw) = raw.filter(|s| !s.is_empty()) else {
-        return Ok(DEFAULT_LIMIT);
+        return Ok(default);
     };
     let n: i64 = raw
         .parse()
         .map_err(|_| ApiError::bad_request("limit must be an integer"))?;
-    Ok(n.clamp(1, i64::from(MAX_LIMIT)) as u32)
+    Ok(n.clamp(1, i64::from(max)) as u32)
 }
 
-fn check_name(s: &str, what: &'static str) -> ApiResult<()> {
+/// Parse a required `conv` value (`#channel` or `@peer`) for `me`.
+pub(crate) fn parse_conv(raw: Option<&str>, me: &str) -> ApiResult<Conv> {
+    let raw = raw
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request("missing conv (use #channel or @peer)"))?;
+    Conv::parse(raw, me).ok_or_else(|| ApiError::bad_request("bad conv (use #channel or @peer)"))
+}
+
+/// Parse a JSON request body. An empty body reads as `{}`.
+pub(crate) fn json_body<T: DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
+    let body = if body.iter().all(u8::is_ascii_whitespace) {
+        &b"{}"[..]
+    } else {
+        body
+    };
+    serde_json::from_slice(body).map_err(|_| ApiError::bad_request("bad JSON body"))
+}
+
+/// A msgid from a path or query: non-empty, bounded, no control characters.
+pub(crate) fn check_msgid(s: &str) -> ApiResult<()> {
+    check_name(s, "bad msgid")
+}
+
+pub(crate) fn check_name(s: &str, what: &'static str) -> ApiResult<()> {
     if s.is_empty() || s.len() > MAX_NAME_LEN || s.chars().any(char::is_control) {
         return Err(ApiError::bad_request(what));
     }
@@ -462,6 +507,8 @@ mod tests {
             sessions: Sessions::new(Duration::from_secs(60)),
             accounts: Accounts::from_toml(ACCOUNTS).unwrap(),
             cors_origin: cors_origin.map(String::from),
+            files_dir: dir.path().join("files"),
+            max_upload_bytes: 1024,
         });
         Fx {
             _dir: dir,
@@ -774,14 +821,13 @@ mod tests {
         let (s, h, _) = call(&fx.app, req("https://chat.example", "GET", false)).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(h[ACCESS_CONTROL_ALLOW_ORIGIN], "https://chat.example");
+        assert_eq!(h[ACCESS_CONTROL_EXPOSE_HEADERS], "content-disposition");
         let (_, h, _) = call(&fx.app, req("https://evil.example", "GET", false)).await;
         assert!(h.get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
         let (s, h, _) = call(&fx.app, req("https://chat.example", "OPTIONS", true)).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
-        assert!(h[ACCESS_CONTROL_ALLOW_METHODS]
-            .to_str()
-            .unwrap()
-            .contains("DELETE"));
+        let methods = h[ACCESS_CONTROL_ALLOW_METHODS].to_str().unwrap();
+        assert!(methods.contains("DELETE") && methods.contains("PUT"));
         assert_eq!(h[ACCESS_CONTROL_ALLOW_ORIGIN], "https://chat.example");
         let (s, h, _) = call(&fx.app, req("https://evil.example", "OPTIONS", true)).await;
         assert_eq!(s, StatusCode::NO_CONTENT);
@@ -801,6 +847,34 @@ mod tests {
         assert_eq!(clamp_limit(Some("999999")).unwrap(), MAX_LIMIT);
         assert_eq!(clamp_limit(Some("7")).unwrap(), 7);
         assert!(clamp_limit(Some("x")).is_err());
+        assert_eq!(parse_limit(None, 10, 100).unwrap(), 10);
+        assert_eq!(parse_limit(Some("500"), 10, 100).unwrap(), 100);
+    }
+
+    #[test]
+    fn conv_and_body_helpers() {
+        assert_eq!(
+            parse_conv(Some("#Lab"), "alice").unwrap(),
+            Conv::channel("#lab")
+        );
+        assert_eq!(
+            parse_conv(Some("@bob"), "alice").unwrap(),
+            Conv::dm("alice", "bob")
+        );
+        for bad in [None, Some(""), Some("lab"), Some("@")] {
+            let e = parse_conv(bad, "alice").unwrap_err();
+            assert_eq!(e.status, StatusCode::BAD_REQUEST);
+        }
+        #[derive(Deserialize)]
+        struct B {
+            x: Option<i64>,
+        }
+        assert_eq!(json_body::<B>(b"").unwrap().x, None);
+        assert_eq!(json_body::<B>(b" \n").unwrap().x, None);
+        assert_eq!(json_body::<B>(br#"{"x": 3}"#).unwrap().x, Some(3));
+        assert!(json_body::<B>(b"[").is_err());
+        assert!(check_msgid("ok").is_ok());
+        assert!(check_msgid("").is_err());
     }
 
     #[tokio::test]

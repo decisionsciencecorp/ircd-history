@@ -28,6 +28,19 @@ pub struct Config {
     /// Exact browser origin allowed by CORS. Unset means no CORS headers.
     #[serde(default)]
     pub cors_origin: Option<String>,
+    /// Upload directory. Default: `files` beside the database.
+    #[serde(default)]
+    pub files_dir: Option<PathBuf>,
+    /// Largest accepted upload, in bytes.
+    #[serde(default = "default_max_upload")]
+    pub max_upload_bytes: u64,
+}
+
+/// Default upload cap: 20 MiB.
+pub const DEFAULT_MAX_UPLOAD: u64 = 20 * 1024 * 1024;
+
+fn default_max_upload() -> u64 {
+    DEFAULT_MAX_UPLOAD
 }
 
 fn default_bind() -> String {
@@ -57,7 +70,21 @@ impl Config {
         Self::from_toml(&text)
     }
 
+    /// Where uploads live: `files_dir`, or `files` beside the database.
+    pub fn files_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.files_dir {
+            return dir.clone();
+        }
+        match self.db.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join("files"),
+            _ => PathBuf::from("files"),
+        }
+    }
+
     fn validate(&mut self) -> Result<()> {
+        if self.max_upload_bytes == 0 {
+            bail!("max_upload_bytes must be greater than 0");
+        }
         if self.session_ttl_secs == 0 {
             bail!("session_ttl_secs must be greater than 0");
         }
@@ -87,6 +114,24 @@ mod tests {
         assert_eq!(cfg.session_ttl_secs, 3600);
         assert!(cfg.cors_origin.is_none());
         assert_eq!(cfg.event_log, PathBuf::from("e"));
+        assert_eq!(cfg.max_upload_bytes, DEFAULT_MAX_UPLOAD);
+        assert_eq!(cfg.files_dir(), PathBuf::from("files"));
+    }
+
+    #[test]
+    fn files_settings() {
+        let cfg = Config::from_toml(
+            "event_log = \"e\"\ndb = \"/var/h/db.sqlite3\"\naccounts_file = \"a\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.files_dir(), PathBuf::from("/var/h/files"));
+        let cfg = Config::from_toml(&format!(
+            "{MIN}files_dir = \"/srv/up\"\nmax_upload_bytes = 10\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.files_dir(), PathBuf::from("/srv/up"));
+        assert_eq!(cfg.max_upload_bytes, 10);
+        assert!(Config::from_toml(&format!("{MIN}max_upload_bytes = 0\n")).is_err());
     }
 
     #[test]

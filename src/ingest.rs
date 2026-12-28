@@ -19,10 +19,19 @@ use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::activity::{self, Event};
+use crate::edits::{self, DELETE_TAG, EDIT_TAG};
 use crate::store::{self, Conv, NewMessage};
+use crate::{files, unread};
 
 /// Most bytes read from the log per poll. A record is far smaller.
 pub const MAX_CHUNK: usize = 4 * 1024 * 1024;
+/// Longest accepted reaction value, in bytes.
+pub const MAX_REACTION_BYTES: usize = 32;
+/// Most distinct reaction values on one message.
+pub const MAX_DISTINCT_REACTIONS: i64 = 20;
+/// Links a message to an upload (`files` module).
+pub const FILE_TAG: &str = "+dsc/file";
 
 const REPLY_TAGS: &[&str] = &["+draft/reply", "+reply"];
 const REACT_TAGS: &[&str] = &["+draft/react", "+react"];
@@ -58,11 +67,16 @@ pub enum Applied {
     Reply,
     Reaction,
     Unreaction,
+    /// `+dsc/edit` replaced a message's text.
+    Edited,
+    /// `+dsc/delete` deleted a message.
+    Deleted,
     Joined,
     Left,
     Duplicate,
     /// Valid record the sidecar does not keep (typing, unauthenticated DM,
-    /// orphan or cross-conversation reaction, unknown command, ...).
+    /// orphan or cross-conversation reaction, reaction over the limits,
+    /// edit or delete by someone other than the author, unknown command, ...).
     Dropped,
     /// Not a JSON object, or missing required fields.
     Malformed,
@@ -124,6 +138,7 @@ pub fn apply_line(conn: &Connection, line: &[u8]) -> Result<Applied> {
             }
             if command == "JOIN" {
                 store::join(conn, &rec.target, &account)?;
+                unread::on_join(conn, &rec.target, &account)?;
                 Ok(Applied::Joined)
             } else {
                 store::leave(conn, &rec.target, &account)?;
@@ -155,22 +170,30 @@ fn apply_message(
     let Some(conv) = conversation(&rec.target, account, target_account) else {
         return Ok(Applied::Dropped);
     };
+    let conv_key = conv.key();
+    if command == "PRIVMSG" {
+        if let Some(target) = tag(&rec.tags, &[EDIT_TAG]).filter(|t| !t.is_empty()) {
+            return edits::apply_edit(conn, &rec.msgid, &conv_key, account, target, &rec.text);
+        }
+    }
     if !store::mark_seen(conn, &rec.msgid)? {
         return Ok(Applied::Duplicate);
     }
-    let conv_key = conv.key();
+    // Threads are one level deep: a reply to a reply joins the root's thread.
     let mut reply_to = None;
     if command == "PRIVMSG" {
         if let Some(parent) = tag(&rec.tags, REPLY_TAGS) {
-            if store::message_conv(conn, parent)?.as_deref() == Some(conv_key.as_str()) {
-                reply_to = Some(parent.to_string());
+            if let Some(p) = store::message_ref(conn, parent)? {
+                if p.conv == conv_key {
+                    reply_to = Some(p.reply_to.unwrap_or_else(|| parent.to_string()));
+                }
             }
         }
     }
     let mut tags = rec.tags.clone();
     tags.remove(TYPING_TAG);
     let tags = Value::Object(tags).to_string();
-    store::insert_message(
+    let seq = store::insert_message(
         conn,
         &NewMessage {
             msgid: &rec.msgid,
@@ -190,6 +213,22 @@ fn apply_message(
             reply_to: reply_to.as_deref(),
         },
     )?;
+    if let (Some(seq), Some(sender)) = (seq, account) {
+        if command == "PRIVMSG" {
+            if let Some(file) = tag(&rec.tags, &[FILE_TAG]) {
+                files::attach(conn, &rec.msgid, file, &conv_key, sender)?;
+            }
+        }
+        unread::advance(conn, sender, &conv_key, seq)?;
+        let event = Event {
+            conv: &conv,
+            msgid: &rec.msgid,
+            actor: sender,
+            ts: &rec.ts,
+            read: false,
+        };
+        activity::on_message(conn, &event, seq, &rec.text, reply_to.as_deref())?;
+    }
     Ok(if reply_to.is_some() {
         Applied::Reply
     } else {
@@ -203,6 +242,15 @@ fn apply_tagmsg(
     account: Option<&str>,
     target_account: Option<&str>,
 ) -> Result<Applied> {
+    if let Some(target) = tag(&rec.tags, &[DELETE_TAG]).filter(|t| !t.is_empty()) {
+        if rec.msgid.is_empty() {
+            return Ok(Applied::Malformed);
+        }
+        let Some(conv) = conversation(&rec.target, account, target_account) else {
+            return Ok(Applied::Dropped);
+        };
+        return edits::apply_delete(conn, &rec.msgid, &conv.key(), account, target);
+    }
     let react = tag(&rec.tags, REACT_TAGS).filter(|r| !r.is_empty());
     let unreact = tag(&rec.tags, UNREACT_TAGS);
     if react.is_none() && unreact.is_none() {
@@ -218,8 +266,18 @@ fn apply_tagmsg(
     let Some(conv) = conversation(&rec.target, account, target_account) else {
         return Ok(Applied::Dropped);
     };
-    if store::message_conv(conn, parent)?.as_deref() != Some(conv.key().as_str()) {
-        return Ok(Applied::Dropped);
+    match store::message_ref(conn, parent)? {
+        Some(p) if p.conv == conv.key() && !p.deleted => {}
+        _ => return Ok(Applied::Dropped),
+    }
+    if let Some(r) = react {
+        if r.len() > MAX_REACTION_BYTES {
+            return Ok(Applied::Dropped);
+        }
+        let (distinct, present) = store::reaction_values(conn, parent, r)?;
+        if !present && distinct >= MAX_DISTINCT_REACTIONS {
+            return Ok(Applied::Dropped);
+        }
     }
     if !store::mark_seen(conn, &rec.msgid)? {
         return Ok(Applied::Duplicate);
@@ -227,9 +285,18 @@ fn apply_tagmsg(
     let mut applied = Applied::Unreaction;
     if let Some(r) = unreact {
         store::remove_reaction(conn, parent, sender, r)?;
+        activity::on_unreaction(conn, parent, sender, r)?;
     }
     if let Some(r) = react {
         store::add_reaction(conn, parent, sender, r)?;
+        let event = Event {
+            conv: &conv,
+            msgid: parent,
+            actor: sender,
+            ts: &rec.ts,
+            read: false,
+        };
+        activity::on_reaction(conn, &event, r)?;
         applied = Applied::Reaction;
     }
     Ok(applied)
@@ -686,6 +753,80 @@ mod tests {
             apply(&conn, &rec("j3", "JOIN", Some("bob"), "nick")),
             Applied::Dropped
         );
+    }
+
+    #[test]
+    fn replies_to_replies_join_the_root_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db(dir.path());
+        apply(&conn, &rec("c1", "PRIVMSG", Some("alice"), "#lab"));
+        let r1 = with_tags(
+            rec("c2", "PRIVMSG", Some("bob"), "#lab"),
+            json!({"+draft/reply": "c1"}),
+        );
+        assert_eq!(apply(&conn, &r1), Applied::Reply);
+        let r2 = with_tags(
+            rec("c3", "PRIVMSG", Some("alice"), "#lab"),
+            json!({"+draft/reply": "c2"}),
+        );
+        assert_eq!(apply(&conn, &r2), Applied::Reply);
+        let got = store::get_message(&conn, "c3").unwrap().unwrap();
+        assert_eq!(got.reply_to.as_deref(), Some("c1"));
+        assert_eq!(store::reply_count(&conn, "c1").unwrap(), 2);
+        assert_eq!(store::reply_count(&conn, "c2").unwrap(), 0);
+    }
+
+    #[test]
+    fn reaction_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db(dir.path());
+        apply(&conn, &rec("c1", "PRIVMSG", Some("alice"), "#lab"));
+        let react = |id: &str, who: &str, value: &str| {
+            with_tags(
+                rec(id, "TAGMSG", Some(who), "#lab"),
+                json!({"+draft/react": value, "+draft/reply": "c1"}),
+            )
+        };
+        let long = "x".repeat(MAX_REACTION_BYTES + 1);
+        assert_eq!(apply(&conn, &react("t0", "bob", &long)), Applied::Dropped);
+        let exact = "x".repeat(MAX_REACTION_BYTES);
+        assert_eq!(apply(&conn, &react("t1", "bob", &exact)), Applied::Reaction);
+        for i in 1..MAX_DISTINCT_REACTIONS {
+            let r = apply(&conn, &react(&format!("u{i}"), "bob", &format!("r{i}")));
+            assert_eq!(r, Applied::Reaction);
+        }
+        assert_eq!(
+            apply(&conn, &react("t2", "carol", "one-too-many")),
+            Applied::Dropped
+        );
+        // Adding someone to an existing value is still fine.
+        assert_eq!(apply(&conn, &react("t3", "carol", "r1")), Applied::Reaction);
+        assert_eq!(
+            store::reactions(&conn, "c1").unwrap().len() as i64,
+            MAX_DISTINCT_REACTIONS
+        );
+        // Reactions on deleted messages are dropped.
+        conn.execute("UPDATE messages SET deleted = 1", []).unwrap();
+        assert_eq!(apply(&conn, &react("t4", "carol", "r2")), Applied::Dropped);
+    }
+
+    #[test]
+    fn own_messages_advance_the_read_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = db(dir.path());
+        apply(&conn, &rec("c1", "PRIVMSG", Some("bob"), "#lab"));
+        assert_eq!(
+            apply(&conn, &rec("j1", "JOIN", Some("Alice"), "#lab")),
+            Applied::Joined
+        );
+        let lab = Conv::channel("#lab").key();
+        assert_eq!(unread::marker(&conn, "alice", &lab).unwrap(), 1);
+        apply(&conn, &rec("c2", "PRIVMSG", Some("bob"), "#lab"));
+        apply(&conn, &rec("c3", "PRIVMSG", Some("ALICE"), "#lab"));
+        assert_eq!(unread::marker(&conn, "alice", &lab).unwrap(), 3);
+        // Anonymous senders move nobody's marker.
+        apply(&conn, &rec("c4", "PRIVMSG", None, "#lab"));
+        assert_eq!(unread::marker(&conn, "alice", &lab).unwrap(), 3);
     }
 
     fn append(path: &std::path::Path, bytes: &[u8]) {

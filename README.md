@@ -1,8 +1,11 @@
 # ircd-history
 
 A history sidecar for [dsc-ircd]. It runs as its own process beside the
-daemon, reads dsc-ircd's local event log, and serves direct-message history,
-thread replies, and reactions over a small authenticated JSON API.
+daemon, reads dsc-ircd's local event log, and serves what an org-chat client
+needs beyond plain IRC over a small authenticated JSON API: direct-message
+history, thread replies, reactions, unread markers, an activity feed,
+full-text search, file uploads, message edits and deletes, pins, and saved
+messages.
 
 It is not an IRCd plugin and does not link against the ircd crate. The only
 interface is the event log file (`docs/EVENT-LOG.md` in the dsc-ircd
@@ -18,19 +21,29 @@ own history database.
 | Channel `PRIVMSG` / `NOTICE` | Message in that channel |
 | Nick `PRIVMSG` / `NOTICE` between two logged-in accounts | Message in the DM conversation of that account pair |
 | Nick message where either side has no SASL account | Not stored |
-| `PRIVMSG` with `+draft/reply` (or `+reply`) | Thread reply, if the parent is in the same conversation |
-| `TAGMSG` with `+draft/react` (or `+react`) and a reply tag | Reaction on the parent, if it is in the same conversation |
+| `PRIVMSG` with `+draft/reply` (or `+reply`) | Thread reply, if the parent is in the same conversation. A reply to a reply joins the root's thread. |
+| `PRIVMSG` with `+dsc/edit=<msgid>` | Not a new message: replaces the target's text if the sender wrote it, in the same conversation |
+| `PRIVMSG` with `+dsc/file=<id>` | Message linked to an upload, if the sender uploaded that file to the same conversation |
+| `TAGMSG` with `+draft/react` (or `+react`) and a reply tag | Reaction on the parent, if it is in the same conversation (at most 32 bytes, at most 20 distinct values per message) |
+| `TAGMSG` with `+dsc/delete=<msgid>` | Deletes the target if the sender wrote it, in the same conversation |
 | `TAGMSG` with `+draft/unreact` (or `+unreact`) and a reply tag | Removes that sender's reaction (all of them if the value is empty) |
 | `TAGMSG` with only `+typing` or other tags | Dropped. Typing is never stored. |
-| `JOIN` | Grants channel membership (durable across disconnects) |
+| `JOIN` | Grants channel membership (durable across disconnects). The first JOIN marks existing history read. |
 | `PART`, `KICK` | Revokes channel membership |
 
 Records are processed in file order and de-duplicated by `msgid`. Malformed
 lines and records with an unknown `v` are skipped.
 
-Channel scrollback itself stays dsc-ircd's job (`CHATHISTORY`). The sidecar
-serves channel **tags** (reply parents, reply counts, reactions) for message
-ids a client already has, and only to current members.
+During ingest the sidecar also keeps read markers (a sender's own message
+marks the conversation read up to it), fills the activity feed (mentions,
+thread replies, reactions), and keeps an FTS5 search index in step with
+edits and deletes.
+
+dsc-ircd still serves live channel scrollback (`CHATHISTORY`). The sidecar
+also serves pages of any conversation the caller can see, channel **tags**
+(reply parents, reply counts, reactions, edit/delete/pin state, files) for
+message ids a client already has, and everything above, only to accounts
+that can currently see the conversation.
 
 ## Running
 
@@ -59,7 +72,13 @@ exists and picks it up when it appears.
 
 See `config.example.toml`. Keys: `bind` (default `127.0.0.1:7680`),
 `event_log`, `db`, `accounts_file`, `poll_ms` (default 250),
-`session_ttl_secs` (default 3600), and optional `cors_origin`.
+`session_ttl_secs` (default 3600), optional `cors_origin`, `files_dir`
+(default: a `files` directory beside `db`), and `max_upload_bytes` (default
+20 MiB).
+
+Upgrading an existing database is automatic and idempotent: new tables and
+columns are added on start, and the search index, read markers, and activity
+feed are built once from the rows already stored.
 
 `accounts_file` holds `[[accounts]]` entries with `name` and `password`, the
 same shape as dsc-ircd's config, so it may point at the ircd config. It is
@@ -71,10 +90,15 @@ read at startup; restart the sidecar after changing accounts.
   binds loopback by default. Do not expose it directly.
 - The database holds DMs. Its file is created `0600` and its parent directory
   is set to `0700`, so give it a directory of its own.
+- Uploads live in `files_dir`, forced to `0700`, each file `0600` under a
+  random id. Display names are never used as paths. Downloads are sent with
+  `nosniff`, `Content-Security-Policy: sandbox`, and `inline` disposition only
+  for PNG, JPEG, GIF, and WebP (detected from magic bytes).
 - Tokens are random 32-byte values held only in memory with a TTL. Failed
   logins are rate limited. Passwords and tokens are never logged.
-- A DM is visible only to its two accounts. Channel tags and channel threads
-  are visible only to current members.
+- A DM is visible only to its two accounts. Channel messages, tags, threads,
+  search hits, files, pins, saves, and activity are visible only to current
+  members. Search applies visibility inside the SQL query.
 
 ### Event log rotation
 
@@ -95,15 +119,33 @@ GET    /v1/dms
 GET    /v1/dms/{peer}/messages?before=<msgid>&limit=N
 GET    /v1/channels/{channel}/tags?msgids=a,b,c
 GET    /v1/threads/{msgid}
+GET    /v1/people
+GET    /v1/channels
+GET    /v1/messages?conv=<conv>&before=<msgid>&limit=N
+GET    /v1/messages/{msgid}/context?limit=N
+GET    /v1/unread
+POST   /v1/read                         {"conv","msgid"?}
+POST   /v1/unread                       {"conv","msgid"}
+GET    /v1/activity?before=<id>&limit=N
+POST   /v1/activity/read
+GET    /v1/search?q=<query>&limit=N&offset=N
+POST   /v1/files?conv=<conv>&name=<filename>   (raw bytes)
+GET    /v1/files?conv=<conv>&limit=N
+GET    /v1/files/{id}
+DELETE /v1/files/{id}
+GET    /v1/pins?conv=<conv>
+PUT    /v1/pins/{msgid}
+DELETE /v1/pins/{msgid}
+GET    /v1/saves?before=<id>&limit=N
+PUT    /v1/saves/{msgid}                {"done"?}
+DELETE /v1/saves/{msgid}
 ```
+
+`conv` is `#channel` or `@peer` (the caller's DM with `peer`).
 
 ## Testing
 
 See [docs/TESTING.md](docs/TESTING.md).
-
-## Not yet
-
-Search, unread markers, files, and message edit/delete are later slices.
 
 ## License
 

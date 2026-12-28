@@ -13,6 +13,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::files::FileInfo;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS ingest_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -55,10 +57,16 @@ CREATE TABLE IF NOT EXISTS members (
     account TEXT NOT NULL,
     PRIMARY KEY (channel, account)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS migrations (
+    name TEXT PRIMARY KEY
+) WITHOUT ROWID;
 ";
 
 /// Separator inside DM conversation keys. Never valid in an account name.
 const DM_SEP: char = '\u{1f}';
+
+/// Longest `conv` address accepted by [`Conv::parse`].
+pub const MAX_CONV_LEN: usize = 257;
 
 /// One conversation: a channel, or the unordered pair of two SASL accounts.
 /// All names are ASCII-lowercased; DM accounts are sorted.
@@ -100,6 +108,42 @@ impl Conv {
         Some(Conv::Dm(a.to_string(), b.to_string()))
     }
 
+    /// Parse an API conversation address: `#channel`, or `@peer` for the
+    /// caller's DM with `peer`. `None` for anything else.
+    pub fn parse(raw: &str, me: &str) -> Option<Self> {
+        if raw.len() < 2
+            || raw.len() > MAX_CONV_LEN
+            || raw
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == ',')
+        {
+            return None;
+        }
+        if raw.starts_with('#') {
+            return Some(Conv::channel(raw));
+        }
+        let peer = raw.strip_prefix('@')?;
+        if peer.contains(['@', '#', '!']) {
+            return None;
+        }
+        Some(Conv::dm(me, peer))
+    }
+
+    /// The API address of this conversation as seen by `me`: `#channel`, or
+    /// `@peer` for a DM (`@me` for a note-to-self DM).
+    pub fn label(&self, me: &str) -> String {
+        match self {
+            Conv::Channel(c) => c.clone(),
+            Conv::Dm(a, b) => {
+                if a.eq_ignore_ascii_case(me) {
+                    format!("@{b}")
+                } else {
+                    format!("@{a}")
+                }
+            }
+        }
+    }
+
     /// Whether `account` may read this conversation right now.
     pub fn visible_to(&self, conn: &Connection, account: &str) -> Result<bool> {
         match self {
@@ -131,6 +175,16 @@ pub struct Message {
     pub reply_to: Option<String>,
     pub reply_count: i64,
     pub reactions: Vec<Reaction>,
+    /// The author replaced the text (`+dsc/edit`).
+    pub edited: bool,
+    /// The author deleted the message (`+dsc/delete`); `text` is empty.
+    pub deleted: bool,
+    /// Pinned in its conversation.
+    pub pinned: bool,
+    /// Attached upload (`+dsc/file`), or `null`.
+    pub file: Option<FileInfo>,
+    #[serde(skip)]
+    pub file_id: Option<String>,
 }
 
 /// One reaction value on a message with who added it.
@@ -178,6 +232,13 @@ pub struct TagInfo {
     pub reply_to: Option<String>,
     pub reply_count: i64,
     pub reactions: Vec<Reaction>,
+    pub edited: bool,
+    pub deleted: bool,
+    /// Current text, present only when the message was edited (and not deleted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub pinned: bool,
+    pub file: Option<FileInfo>,
 }
 
 /// A thread root and its replies, oldest first.
@@ -230,10 +291,13 @@ pub fn prepare_db_path(path: &Path) -> Result<()> {
 /// current schema. Safe to call repeatedly on the same file.
 pub fn open(path: &Path) -> Result<Connection> {
     prepare_db_path(path)?;
-    let conn = Connection::open(path).with_context(|| format!("open db {}", path.display()))?;
+    let mut conn = Connection::open(path).with_context(|| format!("open db {}", path.display()))?;
     conn.busy_timeout(Duration::from_secs(5))?;
     let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
     conn.execute_batch(SCHEMA).context("create schema")?;
+    let tx = conn.transaction()?;
+    migrate(&tx).context("migrate schema")?;
+    tx.commit()?;
     for extra in sidecar_paths(path) {
         if extra.exists() {
             std::fs::set_permissions(&extra, Permissions::from_mode(0o600))
@@ -241,6 +305,75 @@ pub fn open(path: &Path) -> Result<Connection> {
         }
     }
     Ok(conn)
+}
+
+/// Schema additions after slice 4. Every step is idempotent, and one-time
+/// backfills are recorded in `migrations`.
+fn migrate(conn: &Connection) -> Result<()> {
+    add_column(conn, "messages", "edited", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(conn, "messages", "deleted", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(conn, "messages", "file_id", "TEXT")?;
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS messages_file ON messages (file_id);")?;
+    reroot_threads(conn)?;
+    crate::files::migrate(conn)?;
+    crate::pins::migrate(conn)?;
+    crate::saves::migrate(conn)?;
+    crate::unread::migrate(conn)?;
+    crate::activity::migrate(conn)?;
+    crate::search::migrate(conn)?;
+    Ok(())
+}
+
+/// Whether `table` has a column named `column`.
+pub fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(names.iter().any(|n| n.eq_ignore_ascii_case(column)))
+}
+
+/// `ALTER TABLE ADD COLUMN` unless the column already exists. `table`,
+/// `column`, and `decl` are compile-time constants, never user input.
+pub fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    if !has_column(conn, table, column)? {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+    }
+    Ok(())
+}
+
+/// Run `f` once per database, recorded under `name` in `migrations`.
+/// Returns whether it ran.
+pub fn once(
+    conn: &Connection,
+    name: &str,
+    f: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<bool> {
+    let fresh = conn.execute(
+        "INSERT OR IGNORE INTO migrations (name) VALUES (?1)",
+        params![name],
+    )?;
+    if fresh == 1 {
+        f(conn)?;
+    }
+    Ok(fresh == 1)
+}
+
+/// Point every reply at its thread root. Older rows could reply to a reply;
+/// new rows are rooted at ingest. Each pass lifts one level.
+fn reroot_threads(conn: &Connection) -> Result<()> {
+    loop {
+        let n = conn.execute(
+            "UPDATE messages
+                SET reply_to = (SELECT p.reply_to FROM messages p
+                                WHERE p.msgid = messages.reply_to)
+              WHERE reply_to IN (SELECT msgid FROM messages WHERE reply_to IS NOT NULL)",
+            [],
+        )?;
+        if n == 0 {
+            return Ok(());
+        }
+    }
 }
 
 // ---------------------------------------------------------------- ingest state
@@ -278,7 +411,9 @@ pub fn mark_seen(conn: &Connection, msgid: &str) -> Result<bool> {
     Ok(n == 1)
 }
 
-pub fn insert_message(conn: &Connection, m: &NewMessage<'_>) -> Result<()> {
+/// Insert a message and index its text. Returns its `seq`, or `None` when
+/// the msgid was already stored.
+pub fn insert_message(conn: &Connection, m: &NewMessage<'_>) -> Result<Option<i64>> {
     let (dm_a, dm_b) = match m.conv {
         Conv::Dm(a, b) => (Some(a.as_str()), Some(b.as_str())),
         Conv::Channel(_) => (None, None),
@@ -304,7 +439,41 @@ pub fn insert_message(conn: &Connection, m: &NewMessage<'_>) -> Result<()> {
             m.reply_to,
         ],
     )?;
-    Ok(())
+    let changed = conn.changes() == 1;
+    if !changed {
+        return Ok(None);
+    }
+    let seq = conn.last_insert_rowid();
+    crate::search::index(conn, seq, m.text)?;
+    Ok(Some(seq))
+}
+
+/// Ingest-side facts about a stored message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MsgRef {
+    pub seq: i64,
+    pub conv: String,
+    pub account: Option<String>,
+    pub reply_to: Option<String>,
+    pub deleted: bool,
+}
+
+pub fn message_ref(conn: &Connection, msgid: &str) -> Result<Option<MsgRef>> {
+    Ok(conn
+        .query_row(
+            "SELECT seq, conv, account, reply_to, deleted FROM messages WHERE msgid = ?1",
+            params![msgid],
+            |r| {
+                Ok(MsgRef {
+                    seq: r.get(0)?,
+                    conv: r.get(1)?,
+                    account: r.get(2)?,
+                    reply_to: r.get(3)?,
+                    deleted: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
 }
 
 /// Conversation key of a stored message.
@@ -350,6 +519,17 @@ pub fn remove_reaction(
     Ok(())
 }
 
+/// Number of distinct reaction values on `msgid`, and whether `reaction` is
+/// one of them.
+pub fn reaction_values(conn: &Connection, msgid: &str, reaction: &str) -> Result<(i64, bool)> {
+    Ok(conn.query_row(
+        "SELECT COUNT(DISTINCT reaction), COALESCE(MAX(reaction = ?2), 0)
+           FROM reactions WHERE msgid = ?1",
+        params![msgid, reaction],
+        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+    )?)
+}
+
 pub fn join(conn: &Connection, channel: &str, account: &str) -> Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO members (channel, account) VALUES (?1, ?2)",
@@ -379,10 +559,32 @@ pub fn is_member(conn: &Connection, channel: &str, account: &str) -> Result<bool
     Ok(hit.is_some())
 }
 
-const MSG_COLS: &str = "seq, conv, msgid, ts, command, prefix, account, target, \
-                        target_account, text, tags, reply_to";
+/// Channels `account` is currently a member of, sorted.
+pub fn channels_of(conn: &Connection, account: &str) -> Result<Vec<String>> {
+    let mut stmt =
+        conn.prepare("SELECT channel FROM members WHERE account = ?1 ORDER BY channel")?;
+    let rows = stmt
+        .query_map(params![account.to_ascii_lowercase()], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(rows)
+}
 
-fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+/// SQL condition: the message aliased `m` is visible to the lowercased
+/// account bound at placeholder `me` (for example `?1`). DMs need the
+/// account to be a party; channels need current membership.
+pub fn visible_sql(me: &str) -> String {
+    format!(
+        "(m.dm_a = {me} OR m.dm_b = {me} OR (m.dm_a IS NULL AND EXISTS \
+         (SELECT 1 FROM members mb WHERE mb.channel = substr(m.conv, 3) AND mb.account = {me})))"
+    )
+}
+
+/// Columns read by [`row_to_message`], in order.
+pub const MSG_COLS: &str = "seq, conv, msgid, ts, command, prefix, account, target, \
+                            target_account, text, tags, reply_to, edited, deleted, file_id";
+
+/// Build a [`Message`] from a row selected with [`MSG_COLS`].
+pub fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     let tags: String = r.get(10)?;
     Ok(Message {
         seq: r.get(0)?,
@@ -399,10 +601,16 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         reply_to: r.get(11)?,
         reply_count: 0,
         reactions: Vec::new(),
+        edited: r.get(12)?,
+        deleted: r.get(13)?,
+        pinned: false,
+        file: None,
+        file_id: r.get(14)?,
     })
 }
 
-fn select_messages(
+/// Rows of `SELECT MSG_COLS FROM messages <tail>`, undecorated.
+pub fn select_messages(
     conn: &Connection,
     tail: &str,
     params: impl rusqlite::Params,
@@ -449,20 +657,57 @@ pub fn reply_count(conn: &Connection, msgid: &str) -> Result<i64> {
     )?)
 }
 
-fn decorate(conn: &Connection, m: &mut Message) -> Result<()> {
+/// Fill reply count, reactions, pin state, and file. `viewer` decides how
+/// the file's `conv` is labelled.
+pub fn decorate(conn: &Connection, m: &mut Message, viewer: &str) -> Result<()> {
     m.reply_count = reply_count(conn, &m.msgid)?;
     m.reactions = reactions(conn, &m.msgid)?;
+    m.pinned = crate::pins::is_pinned(conn, &m.msgid)?;
+    m.file = match &m.file_id {
+        Some(id) => crate::files::get(conn, id, viewer)?,
+        None => None,
+    };
     Ok(())
 }
 
-/// One message by msgid, with reply count and reactions.
+/// One message by msgid, with reply count and reactions, labelled for its
+/// own author.
 pub fn get_message(conn: &Connection, msgid: &str) -> Result<Option<Message>> {
+    get_message_as(conn, msgid, "")
+}
+
+/// One message by msgid, decorated for `viewer` (empty: its author). Does
+/// not check visibility.
+pub fn get_message_as(conn: &Connection, msgid: &str, viewer: &str) -> Result<Option<Message>> {
     let mut rows = select_messages(conn, "WHERE msgid = ?1", params![msgid])?;
     let Some(mut m) = rows.pop() else {
         return Ok(None);
     };
-    decorate(conn, &mut m)?;
+    let viewer = if viewer.is_empty() {
+        m.account.clone().unwrap_or_default()
+    } else {
+        viewer.to_string()
+    };
+    decorate(conn, &mut m, &viewer)?;
     Ok(Some(m))
+}
+
+/// A message and its conversation, if both exist and `account` may see it.
+pub fn visible_message(
+    conn: &Connection,
+    account: &str,
+    msgid: &str,
+) -> Result<Option<(Conv, Message)>> {
+    let Some(m) = get_message_as(conn, msgid, account)? else {
+        return Ok(None);
+    };
+    let Some(conv) = Conv::from_key(&m.conv) else {
+        return Ok(None);
+    };
+    if !conv.visible_to(conn, account)? {
+        return Ok(None);
+    }
+    Ok(Some((conv, m)))
 }
 
 /// Latest message of every DM conversation `account` is part of, newest first.
@@ -477,7 +722,7 @@ pub fn list_dms(conn: &Connection, account: &str) -> Result<Vec<DmSummary>> {
     )?;
     let mut out = Vec::with_capacity(latest.len());
     for mut m in latest {
-        decorate(conn, &mut m)?;
+        decorate(conn, &mut m, &me)?;
         let peer = peer_name(&m, &me);
         out.push(DmSummary { peer, latest: m });
     }
@@ -507,35 +752,101 @@ pub fn dm_page(
     before: Option<&str>,
     limit: u32,
 ) -> Result<Option<Page>> {
-    let conv = Conv::dm(me, peer).key();
+    conv_page(conn, &Conv::dm(me, peer), me, before, limit, false)
+}
+
+/// A page of any conversation, oldest first, ending before `before`
+/// (exclusive) or at the newest message. With `top_level`, thread replies
+/// are left out. `None` when `before` is not a message in this
+/// conversation. Does not check visibility.
+pub fn conv_page(
+    conn: &Connection,
+    conv: &Conv,
+    viewer: &str,
+    before: Option<&str>,
+    limit: u32,
+    top_level: bool,
+) -> Result<Option<Page>> {
+    let conv = conv.key();
     let before_seq = match before {
-        Some(id) => {
-            let seq: Option<i64> = conn
-                .query_row(
-                    "SELECT seq FROM messages WHERE msgid = ?1 AND conv = ?2",
-                    params![id, conv],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match seq {
-                Some(s) => s,
-                None => return Ok(None),
-            }
-        }
+        Some(id) => match seq_in_conv(conn, id, &conv)? {
+            Some(s) => s,
+            None => return Ok(None),
+        },
         None => i64::MAX,
     };
-    let mut messages = select_messages(
-        conn,
-        "WHERE conv = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
-        params![conv, before_seq, i64::from(limit) + 1],
-    )?;
+    let tail = if top_level {
+        "WHERE conv = ?1 AND seq < ?2 AND reply_to IS NULL ORDER BY seq DESC LIMIT ?3"
+    } else {
+        "WHERE conv = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3"
+    };
+    let mut messages =
+        select_messages(conn, tail, params![conv, before_seq, i64::from(limit) + 1])?;
     let has_more = messages.len() > limit as usize;
     messages.truncate(limit as usize);
     messages.reverse();
     for m in &mut messages {
-        decorate(conn, m)?;
+        decorate(conn, m, viewer)?;
     }
     Ok(Some(Page { messages, has_more }))
+}
+
+/// `seq` of `msgid` if it is a message in conversation key `conv`.
+pub fn seq_in_conv(conn: &Connection, msgid: &str, conv: &str) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT seq FROM messages WHERE msgid = ?1 AND conv = ?2",
+            params![msgid, conv],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Messages around `msgid` in its conversation, oldest first.
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextPage {
+    pub messages: Vec<Message>,
+    pub has_older: bool,
+    pub has_newer: bool,
+}
+
+/// Up to `n` messages before and after `msgid` plus the message itself, in
+/// conversation key `conv`. `None` if `msgid` is not in it.
+pub fn context(
+    conn: &Connection,
+    conv: &str,
+    msgid: &str,
+    n: u32,
+    viewer: &str,
+) -> Result<Option<ContextPage>> {
+    let Some(seq) = seq_in_conv(conn, msgid, conv)? else {
+        return Ok(None);
+    };
+    let take = i64::from(n) + 1;
+    let mut older = select_messages(
+        conn,
+        "WHERE conv = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
+        params![conv, seq, take],
+    )?;
+    let has_older = older.len() > n as usize;
+    older.truncate(n as usize);
+    older.reverse();
+    let mut rest = select_messages(
+        conn,
+        "WHERE conv = ?1 AND seq >= ?2 ORDER BY seq ASC LIMIT ?3",
+        params![conv, seq, take + 1],
+    )?;
+    let has_newer = rest.len() > n as usize + 1;
+    rest.truncate(n as usize + 1);
+    older.extend(rest);
+    for m in &mut older {
+        decorate(conn, m, viewer)?;
+    }
+    Ok(Some(ContextPage {
+        messages: older,
+        has_older,
+        has_newer,
+    }))
 }
 
 /// Thread metadata for each requested msgid that is a message in `channel`.
@@ -543,21 +854,21 @@ pub fn channel_tags(conn: &Connection, channel: &str, msgids: &[String]) -> Resu
     let conv = Conv::channel(channel).key();
     let mut out = Vec::new();
     for id in msgids {
-        let reply_to: Option<Option<String>> = conn
-            .query_row(
-                "SELECT reply_to FROM messages WHERE msgid = ?1 AND conv = ?2",
-                params![id, conv],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(reply_to) = reply_to else {
+        let mut rows = select_messages(conn, "WHERE msgid = ?1 AND conv = ?2", params![id, conv])?;
+        let Some(mut m) = rows.pop() else {
             continue;
         };
+        decorate(conn, &mut m, channel)?;
         out.push(TagInfo {
-            msgid: id.clone(),
-            reply_to,
-            reply_count: reply_count(conn, id)?,
-            reactions: reactions(conn, id)?,
+            msgid: m.msgid,
+            reply_to: m.reply_to,
+            reply_count: m.reply_count,
+            reactions: m.reactions,
+            edited: m.edited,
+            deleted: m.deleted,
+            text: (m.edited && !m.deleted).then_some(m.text),
+            pinned: m.pinned,
+            file: m.file,
         });
     }
     Ok(out)
@@ -566,7 +877,7 @@ pub fn channel_tags(conn: &Connection, channel: &str, msgids: &[String]) -> Resu
 /// A message and its direct replies, if `account` may see its conversation.
 /// Invisible and missing parents both return `None`.
 pub fn thread(conn: &Connection, account: &str, msgid: &str, limit: u32) -> Result<Option<Thread>> {
-    let Some(parent) = get_message(conn, msgid)? else {
+    let Some(parent) = get_message_as(conn, msgid, account)? else {
         return Ok(None);
     };
     let Some(conv) = Conv::from_key(&parent.conv) else {
@@ -583,7 +894,7 @@ pub fn thread(conn: &Connection, account: &str, msgid: &str, limit: u32) -> Resu
     let has_more = replies.len() > limit as usize;
     replies.truncate(limit as usize);
     for m in &mut replies {
-        decorate(conn, m)?;
+        decorate(conn, m, account)?;
     }
     Ok(Some(Thread {
         parent,
@@ -778,6 +1089,11 @@ mod tests {
             reply_to: None,
             reply_count: 0,
             reactions: Vec::new(),
+            edited: false,
+            deleted: false,
+            pinned: false,
+            file: None,
+            file_id: None,
         };
         assert_eq!(peer_name(&m, "alice"), "bob");
         assert_eq!(peer_name(&m, "bob"), "alice");
@@ -857,5 +1173,134 @@ mod tests {
         let m = get_message(&conn, "m").unwrap().unwrap();
         assert_eq!(m.tags, serde_json::json!({}));
         assert!(m.account.is_none());
+    }
+
+    #[test]
+    fn conv_parse_and_label() {
+        assert_eq!(Conv::parse("#Lab", "alice"), Some(Conv::channel("#lab")));
+        assert_eq!(Conv::parse("@Bob", "Alice"), Some(Conv::dm("alice", "bob")));
+        for bad in [
+            "", "#", "@", "lab", "@a b", "#a,b", "@bob@x", "@#x", "@a!b", "#a\u{7}",
+        ] {
+            assert_eq!(Conv::parse(bad, "alice"), None, "{bad:?}");
+        }
+        let long = format!("#{}", "a".repeat(MAX_CONV_LEN));
+        assert_eq!(Conv::parse(&long, "alice"), None);
+        let dm = Conv::dm("alice", "bob");
+        assert_eq!(dm.label("ALICE"), "@bob");
+        assert_eq!(dm.label("bob"), "@alice");
+        assert_eq!(Conv::dm("alice", "alice").label("alice"), "@alice");
+        assert_eq!(Conv::channel("#Lab").label("x"), "#lab");
+    }
+
+    #[test]
+    fn migrations_are_guarded_and_run_once() {
+        let (_d, conn) = db();
+        assert!(has_column(&conn, "messages", "edited").unwrap());
+        assert!(!has_column(&conn, "messages", "nope").unwrap());
+        add_column(&conn, "messages", "edited", "INTEGER NOT NULL DEFAULT 0").unwrap();
+        add_column(&conn, "members", "probe", "TEXT").unwrap();
+        assert!(has_column(&conn, "members", "probe").unwrap());
+        let mut runs = 0;
+        assert!(once(&conn, "probe", |_| {
+            runs += 1;
+            Ok(())
+        })
+        .unwrap());
+        assert!(!once(&conn, "probe", |_| {
+            runs += 1;
+            Ok(())
+        })
+        .unwrap());
+        assert_eq!(runs, 1);
+    }
+
+    #[test]
+    fn upgrade_from_slice_4_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.sqlite3");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(SCHEMA).unwrap();
+            old.execute_batch(
+                "INSERT INTO messages (msgid, conv, command, ts, prefix, account, target,
+                                       text, tags, reply_to) VALUES
+                   ('c1', 'c:#lab', 'PRIVMSG', '2026-12-28T00:00:00.000Z', 'p', 'alice',
+                    '#lab', 'hello @bob', '{}', NULL),
+                   ('c2', 'c:#lab', 'PRIVMSG', '2026-12-28T00:00:01.000Z', 'p', 'bob',
+                    '#lab', 're', '{}', 'c1'),
+                   ('c3', 'c:#lab', 'PRIVMSG', '2026-12-28T00:00:02.000Z', 'p', 'alice',
+                    '#lab', 're re', '{}', 'c2');
+                 INSERT INTO members VALUES ('#lab', 'alice'), ('#lab', 'bob');
+                 INSERT INTO reactions (msgid, account_key, account, reaction)
+                   VALUES ('c1', 'bob', 'bob', '+1');",
+            )
+            .unwrap();
+        }
+        for _ in 0..2 {
+            let conn = open(&path).unwrap();
+            let m = get_message(&conn, "c3").unwrap().unwrap();
+            assert_eq!(m.reply_to.as_deref(), Some("c1"), "re-rooted");
+            assert!(!m.edited && !m.deleted && !m.pinned && m.file.is_none());
+            let q = crate::search::parse_query("hello").unwrap();
+            let (hits, _) = crate::search::search(&conn, "alice", &q, None, 10, 0).unwrap();
+            assert_eq!(hits.len(), 1, "search backfilled once");
+            let lab = Conv::channel("#lab");
+            assert_eq!(
+                crate::unread::summary(&conn, "alice", &lab).unwrap().unread,
+                0
+            );
+            let f = crate::activity::feed(&conn, "alice", None, 50).unwrap();
+            assert_eq!(f.items.len(), 2, "reply and reaction");
+            assert_eq!(f.unread, 0);
+            let f = crate::activity::feed(&conn, "bob", None, 50).unwrap();
+            assert_eq!(f.items.len(), 2, "mention and reply");
+        }
+    }
+
+    #[test]
+    fn helpers_for_features() {
+        let (_d, conn) = db();
+        let lab = Conv::channel("#lab");
+        put(&conn, "c1", &lab, "alice", None);
+        let dup = NewMessage {
+            msgid: "c1",
+            conv: &lab,
+            command: "PRIVMSG",
+            ts: "t",
+            prefix: "p",
+            account: None,
+            target: "#lab",
+            target_account: None,
+            text: "x",
+            tags: "{}",
+            reply_to: None,
+        };
+        assert_eq!(insert_message(&conn, &dup).unwrap(), None);
+        add_reaction(&conn, "c1", "bob", "+1").unwrap();
+        assert_eq!(reaction_values(&conn, "c1", "+1").unwrap(), (1, true));
+        assert_eq!(reaction_values(&conn, "c1", "x").unwrap(), (1, false));
+        assert_eq!(reaction_values(&conn, "zz", "x").unwrap(), (0, false));
+        join(&conn, "#lab", "alice").unwrap();
+        join(&conn, "#b", "Alice").unwrap();
+        assert_eq!(channels_of(&conn, "ALICE").unwrap(), ["#b", "#lab"]);
+        assert!(channels_of(&conn, "bob").unwrap().is_empty());
+        let (conv, m) = visible_message(&conn, "alice", "c1").unwrap().unwrap();
+        assert_eq!((conv, m.msgid.as_str()), (lab.clone(), "c1"));
+        assert!(visible_message(&conn, "bob", "c1").unwrap().is_none());
+        assert!(visible_message(&conn, "alice", "zz").unwrap().is_none());
+        assert!(context(&conn, &lab.key(), "zz", 5, "alice")
+            .unwrap()
+            .is_none());
+        let r = message_ref(&conn, "c1").unwrap().unwrap();
+        assert_eq!(r.conv, lab.key());
+        assert_eq!(r.account.as_deref(), Some("alice"));
+        assert!(!r.deleted);
+        assert!(message_ref(&conn, "zz").unwrap().is_none());
+        assert_eq!(seq_in_conv(&conn, "c1", &lab.key()).unwrap(), Some(r.seq));
+        assert_eq!(seq_in_conv(&conn, "c1", "c:#other").unwrap(), None);
+        conn.execute("UPDATE messages SET conv = 'x:bad' WHERE msgid = 'c1'", [])
+            .unwrap();
+        assert!(visible_message(&conn, "alice", "c1").unwrap().is_none());
     }
 }

@@ -26,3 +26,10 @@ session_ttl_secs = 3600
 
 # Exact browser origin allowed to call the API (CORS). Omit for no CORS.
 # cors_origin = "https://chat.example.com"
+
+# Where uploaded files are stored. Forced to 0700; each file is 0600 under a
+# random id. Default: a "files" directory beside the database.
+# files_dir = "/var/lib/ircd-history/files"
+
+# Largest accepted upload, in bytes. Default 20 MiB.
+max_upload_bytes = 20971520

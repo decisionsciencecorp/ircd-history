@@ -3,14 +3,28 @@
 //! It tails dsc-ircd's local NDJSON event log (`docs/EVENT-LOG.md` in the
 //! ircd repository), keeps DMs, thread replies, reactions, and channel
 //! membership in its own SQLite database, and serves them over a small
-//! authenticated JSON API. It never writes to the event log and never reads
-//! dsc-ircd's own history database.
+//! authenticated JSON API. On top of that it keeps read markers, an
+//! activity feed, a full-text index, uploaded files, edits and deletes,
+//! pins, and saved messages. It never writes to the event log and never
+//! reads dsc-ircd's own history database.
 
+pub mod activity;
 pub mod api;
 pub mod auth;
+pub mod clock;
 pub mod config;
+pub mod edits;
+pub mod files;
 pub mod ingest;
+pub mod messages;
+pub mod pins;
+pub mod saves;
+pub mod search;
 pub mod store;
+pub mod unread;
+
+#[cfg(test)]
+pub(crate) mod testutil;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -58,6 +72,8 @@ pub async fn start(cfg: &Config) -> Result<Running> {
     }
     let api_conn = store::open(&cfg.db)?;
     let ingest_conn = store::open(&cfg.db)?;
+    let files_dir = cfg.files_dir();
+    files::prepare_dir(&files_dir)?;
     let listener = TcpListener::bind(cfg.bind.as_str())
         .await
         .with_context(|| format!("bind {}", cfg.bind))?;
@@ -72,6 +88,8 @@ pub async fn start(cfg: &Config) -> Result<Running> {
         sessions: auth::Sessions::new(Duration::from_secs(cfg.session_ttl_secs)),
         accounts,
         cors_origin: cfg.cors_origin.clone(),
+        files_dir,
+        max_upload_bytes: cfg.max_upload_bytes,
     });
     let app = api::router(state);
     let (tx, rx) = oneshot::channel::<()>();
@@ -116,6 +134,10 @@ mod tests {
         let running = start(&cfg).await.unwrap();
         assert_ne!(running.addr().port(), 0);
         running.stop().await.unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let files = dir.path().join("db").join("files");
+        let mode = std::fs::metadata(files).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "files directory is private");
     }
 
     #[tokio::test(flavor = "multi_thread")]

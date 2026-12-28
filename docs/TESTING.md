@@ -9,15 +9,28 @@ cargo test
 This runs:
 
 - unit tests in `src/` for config, auth (password compare, sessions, rate
-  limits), store (schema, permissions, queries, privacy), ingest (record
-  handling, offsets, truncation, replacement, partial lines), and the HTTP
-  handlers (through `tower::ServiceExt::oneshot`);
+  limits), store (schema, permissions, queries, privacy, guarded migrations,
+  upgrade from the slice 4 schema), ingest (record handling, offsets,
+  truncation, replacement, partial lines, thread rooting, reaction limits),
+  clock (dates), and every feature module with its HTTP handlers (through
+  `tower::ServiceExt::oneshot`, using the fixture in `src/testutil.rs`):
+  `messages`, `unread`, `activity`, `search`, `files`, `edits`, `pins`,
+  `saves`;
 - `tests/e2e.rs`, which starts the service on an ephemeral loopback port with
   a temp event log and database, appends fixture records for alice and bob
   (JOIN, channel PRIVMSG, DM, thread reply, reactions, typing), logs in over
   real TCP HTTP, stops and restarts the service, and checks that the DM,
   thread, and reactions survive, that carol cannot read any of it, that PART
-  revokes channel access, and that unauthenticated requests get `401`.
+  revokes channel access, and that unauthenticated requests get `401`;
+- `tests/features_e2e.rs`, the same setup with a 4 KiB upload cap, covering
+  over real HTTP: activity (mention, reply, reaction, mark all read); search
+  (channel hit, DM hit, `in:`/`from:`/`on:`/`before:`/`after:`, phrases,
+  FTS syntax that must not error, bad dates, and carol not finding alice and
+  bob's DM); context around a hit; file upload, fetch by another member with
+  the safety headers, `404` for a non-member, `413` over the cap, and the
+  `+dsc/file` link; edits and deletes by the author and rejection of others;
+  pins and saves; unread counts, `POST /v1/read`, and `POST /v1/unread`;
+  then a restart, after which all of it is still there.
 
 ## Coverage
 

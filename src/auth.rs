@@ -79,6 +79,14 @@ impl Accounts {
         self.entries.is_empty()
     }
 
+    /// Configured account names, sorted case-insensitively, without repeats.
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.entries.iter().map(|e| e.name.clone()).collect();
+        names.sort_by_key(|n| n.to_ascii_lowercase());
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        names
+    }
+
     /// Check a name and password. Names compare ASCII case-insensitively, as in
     /// dsc-ircd SASL. Every entry's password is compared in constant time so the
     /// work done does not depend on which account matched. Returns the account
@@ -114,7 +122,7 @@ pub fn new_token() -> Result<String> {
     Ok(hex(&buf))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -323,6 +331,14 @@ password = "x"
         assert!(!a.is_empty());
         assert!(Accounts::from_toml("").unwrap().is_empty());
         assert!(Accounts::from_toml("[[accounts]]\nname = 1\n").is_err());
+        assert_eq!(a.names(), ["Alice", "bob"]);
+        let dup = Accounts::from_toml(
+            "[[accounts]]\nname = \"zed\"\npassword = \"x\"\n\
+             [[accounts]]\nname = \"ZED\"\npassword = \"y\"\n\
+             [[accounts]]\nname = \"amy\"\npassword = \"z\"\n",
+        )
+        .unwrap();
+        assert_eq!(dup.names(), ["amy", "zed"]);
     }
 
     #[test]
