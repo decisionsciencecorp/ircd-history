@@ -2,6 +2,8 @@
 
 The maintained tree, including the web client and the install guides, is [decisionsciencecorp/ircd-org](https://github.com/decisionsciencecorp/ircd-org). This repository is the earlier sidecar-only tree.
 
+To set up the maintained version with an AI agent, give it [AGENTS.md](AGENTS.md).
+
 A history sidecar for [dsc-ircd]. It runs as its own process beside the
 daemon, reads dsc-ircd's local event log, and serves what an org-chat client
 needs beyond plain IRC over a small authenticated JSON API: direct-message
@@ -14,7 +16,7 @@ interface is the event log file (`docs/EVENT-LOG.md` in the dsc-ircd
 repository). The sidecar opens that file read-only and never reads dsc-ircd's
 own history database.
 
-[dsc-ircd]: ../ircd
+[dsc-ircd]: https://github.com/decisionsciencecorp/ircd
 
 ## What it keeps
 
